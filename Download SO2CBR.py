@@ -3,6 +3,7 @@ import logging
 import os
 
 from datetime import datetime, timedelta
+from functools import lru_cache
 from urllib.parse import urlparse
 
 import oauthlib
@@ -13,12 +14,49 @@ from requests_oauthlib import OAuth2Session
 from pystac import Collection
 from pystac_client import ItemSearch
 import shapely
+from shapely.validation import explain_validity
 import boto3
 
 from botocore.config import Config as BotoConfig
 from boto3.s3.transfer import TransferConfig
 
 import config
+
+_COBRA_ID_FILTER = {
+    "op": "or",
+    "args": [
+        {"op": "like", "args": [{"property": "id"}, "%020700%"]},
+        {"op": "like", "args": [{"property": "id"}, "%020800%"]},
+    ],
+}
+
+
+@lru_cache(maxsize=1)
+def get_search_geometry():
+    footprints = []
+    for west, east, south, north in config.SECTORS:
+        footprint = [
+            [
+                [west, south],
+                [east, south],
+                [east, north],
+                [west, north],
+                [west, south]
+            ]
+        ]
+
+        footprints.append(footprint)
+
+    multipoly = shapely.geometry.MultiPolygon(footprints)
+    if not multipoly.is_valid:
+        raise ValueError(f"Invalid search geometry: {explain_validity(multipoly)}")
+
+    return multipoly
+
+
+def _is_cobra_product_id(product_id):
+    return "_020700_" in product_id or "_020800_" in product_id
+
 
 def sentinelhub_compliance_hook(response):
     response.raise_for_status()
@@ -97,36 +135,24 @@ def download_s3(url, download_name):
 def get_alaska_products(date_from, date_to):
     endpoint = 'https://stac.dataspace.copernicus.eu/v1/search'
 
-
-    footprints = []
-    for west, east, south, north in config.SECTORS:
-        footprint = [
-            [
-                [west, south],
-                [east, south],
-                [east, north],
-                [west, north],
-                [west, south]
-            ]
-        ]
-
-        footprints.append(footprint)
-
-    multipoly = shapely.geometry.MultiPolygon(footprints)
+    multipoly = get_search_geometry()
 
     search = ItemSearch(
         endpoint,
+        method="POST",
         sortby="-start_datetime",
         collections = ["sentinel-5p-l2-so2-rpro"],
         datetime = [date_from, date_to],
-        intersects = multipoly
+        intersects = multipoly,
+        filter = _COBRA_ID_FILTER,
+        filter_lang = "cql2-json"
     )
     total_matched=search.matched()
     items=search.items()
 
     print(f"Downloading approximately {total_matched} files")
 
-    cobra_items = (item for item in items if "_020700_" in item.id or "_020800_" in item.id)
+    cobra_items = (item for item in items if _is_cobra_product_id(item.id))
     for item in cobra_items:
         # print("Assets:", item.assets)
         filename = f"{item.id}.nc"
@@ -213,10 +239,10 @@ if __name__ == "__main__":
     #     end_date = date_obj.replace(hour=23, minute=59, second=59, microsecond=999999)
     #     get_alaska_products(start_date, end_date)
 
-    end = datetime(2020, 8, 1)
+    end = datetime(2019, 11, 10)
     period = 7
     start = end - timedelta(days = period)
-    while start >= datetime(2019, 12, 31):
+    while start >= datetime(2018, 1, 1):
        print(f"Getting data products for {start} - {end}")
        get_alaska_products(start, end)
        end = start - timedelta(minutes = 1)
